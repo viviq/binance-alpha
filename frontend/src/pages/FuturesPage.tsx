@@ -18,6 +18,7 @@ import {
   Button,
   Snackbar,
   TableSortLabel,
+  TextField,
 } from '@mui/material';
 import {
   TrendingUp,
@@ -25,6 +26,7 @@ import {
   Schedule,
   OpenInNew,
   Refresh,
+  Lock,
 } from '@mui/icons-material';
 import { format } from 'date-fns';
 import { zhCN } from 'date-fns/locale';
@@ -56,6 +58,29 @@ const getSortValue = (coin: CoinData, key: SortKey): number | null => {
   }
 };
 
+// 访问密码：7Club + 当天日期（北京时间 yyyyMMdd），例如 7Club20261208。
+// 未解锁时只展示前 PREVIEW_ROWS 行；解锁状态按日期保存在本地，第二天需重新输入。
+const PREVIEW_ROWS = 10;
+const UNLOCK_STORAGE_KEY = 'futures_unlocked_date';
+
+const getTodayKey = (): string =>
+  new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Shanghai',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  })
+    .format(new Date())
+    .replace(/-/g, '');
+
+const isUnlockedToday = (): boolean => {
+  try {
+    return localStorage.getItem(UNLOCK_STORAGE_KEY) === getTodayKey();
+  } catch {
+    return false;
+  }
+};
+
 interface UpcomingFuture {
   symbol: string;
   name?: string;
@@ -73,6 +98,9 @@ const FuturesPage: React.FC = () => {
   const [refreshing, setRefreshing] = useState(false);
   const [sortKey, setSortKey] = useState<SortKey>('listing_time');
   const [sortOrder, setSortOrder] = useState<SortOrder>('desc');
+  const [unlocked, setUnlocked] = useState<boolean>(isUnlockedToday);
+  const [password, setPassword] = useState('');
+  const [passwordError, setPasswordError] = useState(false);
   const [snackbar, setSnackbar] = useState<{
     open: boolean;
     message: string;
@@ -113,6 +141,27 @@ const FuturesPage: React.FC = () => {
       return va === vb ? a.symbol.localeCompare(b.symbol) : (va - vb) * direction;
     });
   }, [futuresCoins, sortKey, sortOrder]);
+
+  // 未解锁时只渲染前几行（不渲染隐藏行，避免通过模糊/样式绕过）
+  const visibleCoins = unlocked ? sortedCoins : sortedCoins.slice(0, PREVIEW_ROWS);
+  const hiddenCount = sortedCoins.length - visibleCoins.length;
+
+  const handleUnlock = (event: React.FormEvent) => {
+    event.preventDefault();
+    const todayKey = getTodayKey();
+    if (password.trim() === `7Club${todayKey}`) {
+      try {
+        localStorage.setItem(UNLOCK_STORAGE_KEY, todayKey);
+      } catch {
+        // 无法写入本地存储时仅本次页面有效
+      }
+      setUnlocked(true);
+      setPasswordError(false);
+      setPassword('');
+    } else {
+      setPasswordError(true);
+    }
+  };
 
   // 点击列头：同一列切换升降序；切换到新列时默认降序（最新/最大在前）
   const handleSort = useCallback((key: SortKey) => {
@@ -434,7 +483,7 @@ const FuturesPage: React.FC = () => {
                 </TableCell>
               </TableRow>
             ) : (
-              sortedCoins.map((coin, index) => (
+              visibleCoins.map((coin, index) => (
                 <TableRow
                   key={coin.symbol}
                   hover
@@ -585,6 +634,41 @@ const FuturesPage: React.FC = () => {
           </TableBody>
         </Table>
       </TableContainer>
+
+      {/* 未解锁：输入访问密码查看完整列表 */}
+      {hiddenCount > 0 && (
+        <Paper
+          component="form"
+          onSubmit={handleUnlock}
+          sx={{ mt: 2, p: 3, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 2 }}
+        >
+          <Typography variant="h6" sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+            <Lock />
+            还有 {hiddenCount} 个合约未显示
+          </Typography>
+          <Typography variant="body2" color="text.secondary">
+            输入访问密码查看完整列表
+          </Typography>
+          <Box sx={{ display: 'flex', gap: 1, alignItems: 'flex-start' }}>
+            <TextField
+              type="password"
+              size="small"
+              label="访问密码"
+              value={password}
+              onChange={e => {
+                setPassword(e.target.value);
+                setPasswordError(false);
+              }}
+              error={passwordError}
+              helperText={passwordError ? '密码错误' : ' '}
+              autoComplete="off"
+            />
+            <Button type="submit" variant="contained" disabled={!password}>
+              解锁
+            </Button>
+          </Box>
+        </Paper>
+      )}
 
       {/* 底部说明 */}
       <Box sx={{ mt: 2 }}>
