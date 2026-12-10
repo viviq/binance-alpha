@@ -28,6 +28,43 @@ export interface FuturesListItem {
   hidden?: boolean;
 }
 
+// 代币供应量（price 为数据源给出的参考价格，用来确认是同一资产）
+export interface TokenSupply {
+  circulating: number | null;
+  total: number | null;
+  max: number | null;
+  price: number | null;
+}
+
+// 参考价格与当前价格相差在这个倍数以内才视为同一资产
+const SUPPLY_PRICE_TOLERANCE = 2;
+
+/**
+ * 从同代码的多个候选中挑出与当前价格最接近的一个；都对不上时返回 null，
+ * 避免同名的其他资产（如 Monero 与 Monero AI）被错配。
+ */
+export function pickSupply(candidates: TokenSupply[] | undefined, price: number): TokenSupply | null {
+  let best: TokenSupply | null = null;
+  let bestDistance = Infinity;
+  for (const c of candidates ?? []) {
+    if (!c.price || c.price <= 0) continue;
+    const distance = Math.abs(Math.log(c.price / price));
+    if (distance <= Math.log(SUPPLY_PRICE_TOLERANCE) && distance < bestDistance) {
+      best = c;
+      bestDistance = distance;
+    }
+  }
+  return best;
+}
+
+// 流通市值 = 流通量 × 价格；FDV = 最大供应量（没有则用总量）× 价格，且不小于流通市值
+export function supplyMarketValues(supply: TokenSupply | null, price: number): { market_cap: number | null; fdv: number | null } {
+  if (!supply?.circulating) return { market_cap: null, fdv: null };
+  const marketCap = supply.circulating * price;
+  const fullSupply = supply.max ?? supply.total;
+  return { market_cap: marketCap, fdv: fullSupply ? Math.max(fullSupply * price, marketCap) : null };
+}
+
 const UNIT_PREFIX = /^(1000000|100000|10000|1000|1M)(?=[A-Z])/;
 
 // 去掉合约代码的数量前缀：1000PEPE -> PEPE
@@ -86,13 +123,15 @@ export function alphaFuturesItem(
 
 /**
  * 由行情快照生成未经 Alpha 的合约条目。
- * 价格优先用现货，没有现货时用合约价格；拿不到流通量/总量，所以市值和 FDV 为空。
+ * 价格优先用现货，没有现货时用合约价格；市值和 FDV 由供应量数据计算，查不到时为空。
+ * @param supplies 按代币代码（不带数量前缀）分组的供应量候选
  */
 export function cexFuturesItem(
   futuresSymbol: string,
   snapshot: MarketSnapshot,
   openInterests: Map<string, number>,
-  spotListedAt: Map<string, string>
+  spotListedAt: Map<string, string>,
+  supplies: Map<string, TokenSupply[]> = new Map()
 ): FuturesListItem | null {
   const info = snapshot.futuresSymbols.get(futuresSymbol);
   const futuresTicker = snapshot.futuresTickers.get(futuresSymbol);
@@ -114,6 +153,7 @@ export function cexFuturesItem(
   const oiContracts = openInterests.get(futuresSymbol);
   const listingTime = new Date(info.onboardDate || Date.now()).toISOString();
   const spotListed = spot ? spotListedAt.get(spot.pair) ?? null : null;
+  const { market_cap, fdv } = supplyMarketValues(pickSupply(supplies.get(stripUnitPrefix(base)), currentPrice), currentPrice);
 
   return {
     symbol: stripUnitPrefix(base),
@@ -124,8 +164,8 @@ export function cexFuturesItem(
     current_price: currentPrice,
     price_change: toFiniteNumber((spotTicker ?? futuresTicker).priceChangePercent),
     volume_24h: toFiniteNumber((spotTicker ?? futuresTicker).quoteVolume),
-    market_cap: null,
-    fdv: null,
+    market_cap,
+    fdv,
     futures_data: {
       is_listed: true,
       listing_time: listingTime,

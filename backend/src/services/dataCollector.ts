@@ -5,7 +5,15 @@ import { logger } from '../utils/logger';
 import { announcementService } from './announcementService';
 import { CoinData } from '../types';
 import { buildCoinData, binancePairSymbol, selectMatchingMarketData } from './coinBuilder';
-import { FuturesListItem, alphaFuturesItem, cexFuturesItem, mergeFuturesItems, resolveSpotPair } from './futuresList';
+import {
+  FuturesListItem,
+  TokenSupply,
+  alphaFuturesItem,
+  cexFuturesItem,
+  mergeFuturesItems,
+  resolveSpotPair,
+  stripUnitPrefix,
+} from './futuresList';
 import { CACHE_KEYS } from './messageQueue';
 
 // 一轮采集中单个 Alpha 币种的处理结果
@@ -20,11 +28,15 @@ interface ProcessedCoin {
 const FUTURES_LIST_TTL_SECONDS = 3600;
 // 每轮最多补查的现货上线时间数量（每个交易对只查一次，之后存库），避免首次运行时请求过于集中
 const SPOT_LISTING_LOOKUPS_PER_RUN = 150;
+// 供应量变化很慢，每 30 分钟刷新一次
+const SUPPLY_REFRESH_MS = 30 * 60 * 1000;
 
 export class DataCollector {
   private binanceService: BinanceService;
   private isCollecting: boolean = false;
   private existingCoins: Map<string, CoinData> = new Map();
+  private supplies: Map<string, TokenSupply[]> = new Map();
+  private suppliesFetchedAt = 0;
 
   constructor() {
     this.binanceService = new BinanceService();
@@ -169,16 +181,41 @@ export class DataCollector {
       logger.info(`补充现货上线时间 ${fetched.size}/${missing.length} 个`);
     }
 
+    const supplies = await this.getSupplies(cexPairs.map(pair => {
+      const base = snapshot.futuresSymbols.get(pair)?.baseAsset || pair.replace(/USDT$/, '');
+      return stripUnitPrefix(base);
+    }));
+
     const alphaItems = alphaListed
       .map(p => alphaFuturesItem(p.coin, p.futuresSymbol, p.spotSymbol, spotListedAt))
       .filter((item): item is FuturesListItem => item !== null);
     const cexItems = cexPairs
-      .map(pair => cexFuturesItem(pair, snapshot, openInterests, spotListedAt))
+      .map(pair => cexFuturesItem(pair, snapshot, openInterests, spotListedAt, supplies))
       .filter((item): item is FuturesListItem => item !== null);
 
     const items = mergeFuturesItems(alphaItems, cexItems);
     await messageQueue.setCache(CACHE_KEYS.FUTURES_LIST, items, FUTURES_LIST_TTL_SECONDS);
     logger.info(`合约页列表已更新：Alpha ${alphaItems.length} 个，非 Alpha ${cexItems.length} 个`);
+  }
+
+  /**
+   * 未经 Alpha 的合约代币的供应量：先用币安币种列表，查不到的（只有合约没有现货）再查 CMC。
+   * 结果缓存 30 分钟；本次刷新失败时沿用上一次的数据。
+   */
+  private async getSupplies(tokens: string[]): Promise<Map<string, TokenSupply[]>> {
+    if (this.supplies.size > 0 && Date.now() - this.suppliesFetchedAt < SUPPLY_REFRESH_MS) return this.supplies;
+
+    const supplies = await this.binanceService.getBinanceSupplies();
+    const missing = Array.from(new Set(tokens)).filter(token => !supplies.has(token));
+    const cmc = await this.binanceService.getCmcSupplies(missing);
+    cmc.forEach((list, token) => supplies.set(token, list));
+
+    if (supplies.size > 0) {
+      this.supplies = supplies;
+      this.suppliesFetchedAt = Date.now();
+      logger.info(`供应量已刷新：币安 ${supplies.size - cmc.size} 个，CMC ${cmc.size}/${missing.length} 个`);
+    }
+    return this.supplies;
   }
 
   // 处理单个币种数据（纯计算，不发网络请求）

@@ -1,6 +1,7 @@
 import axios, { AxiosInstance } from 'axios';
 import { logger } from '../utils/logger';
 import { CoinData, FuturesData } from '../types';
+import type { TokenSupply } from './futuresList';
 
 export class BinanceService {
   private spotApi: AxiosInstance;
@@ -230,6 +231,52 @@ export class BinanceService {
     return result;
   }
 
+  // 币安币种列表（现货 USDT 交易对）中的流通量、总量、最大供应量，按代币代码分组
+  async getBinanceSupplies(): Promise<Map<string, TokenSupply[]>> {
+    const result = new Map<string, TokenSupply[]>();
+    try {
+      const response = await axios.get('https://www.binance.com/bapi/composite/v1/public/marketing/symbol/list', {
+        timeout: 15000,
+      });
+      for (const row of response.data?.data ?? []) {
+        const supply = toTokenSupply(row.circulatingSupply, row.totalSupply, row.maxSupply, row.price);
+        if (!supply || typeof row.baseAsset !== 'string') continue;
+        const list = result.get(row.baseAsset) ?? [];
+        list.push(supply);
+        result.set(row.baseAsset, list);
+      }
+    } catch (error: any) {
+      logger.error('获取币安币种供应量失败:', error.message);
+    }
+    return result;
+  }
+
+  // 通过币安转发的 CMC 行情接口查询供应量（用于没有现货的合约）；同一代码可能对应多个资产
+  async getCmcSupplies(symbols: string[], batchSize: number = 50): Promise<Map<string, TokenSupply[]>> {
+    const result = new Map<string, TokenSupply[]>();
+    for (let i = 0; i < symbols.length; i += batchSize) {
+      const batch = symbols.slice(i, i + batchSize);
+      try {
+        const response = await axios.get(
+          'https://www.binance.com/bapi/composite/v1/public/promo/cmc/cryptocurrency/quotes/latest',
+          { params: { symbol: batch.join(',') }, timeout: 15000 }
+        );
+        const data = response.data?.data?.body?.data ?? {};
+        for (const [symbol, entries] of Object.entries<any>(data)) {
+          const list: TokenSupply[] = [];
+          for (const e of Array.isArray(entries) ? entries : [entries]) {
+            const supply = toTokenSupply(e?.circulating_supply, e?.total_supply, e?.max_supply, e?.quote?.USD?.price);
+            if (supply) list.push(supply);
+          }
+          if (list.length > 0) result.set(symbol, list);
+        }
+      } catch (error: any) {
+        logger.error('获取 CMC 供应量失败:', error.message);
+      }
+    }
+    return result;
+  }
+
   // 现货交易对首次上线时间：取第一根日 K 线的开盘时间；请求失败或没有数据时返回 null
   async getSpotFirstOpenTime(pair: string): Promise<string | null> {
     try {
@@ -303,4 +350,20 @@ function toNumber(value: unknown): number | null {
 function toPositive(value: unknown): number | null {
   const n = toNumber(value);
   return n !== null && n > 0 ? n : null;
+}
+
+function positiveNumber(value: unknown): number | null {
+  const n = Number(value);
+  return value !== null && value !== undefined && Number.isFinite(n) && n > 0 ? n : null;
+}
+
+// 只接受有流通量和参考价格的供应量数据
+function toTokenSupply(circulating: unknown, total: unknown, max: unknown, price: unknown): TokenSupply | null {
+  const supply = {
+    circulating: positiveNumber(circulating),
+    total: positiveNumber(total),
+    max: positiveNumber(max),
+    price: positiveNumber(price),
+  };
+  return supply.circulating !== null && supply.price !== null ? supply : null;
 }

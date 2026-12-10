@@ -3,8 +3,10 @@ import {
   alphaFuturesItem,
   cexFuturesItem,
   mergeFuturesItems,
+  pickSupply,
   resolveSpotPair,
   stripUnitPrefix,
+  supplyMarketValues,
 } from '../services/futuresList';
 import { CoinData } from '../types';
 
@@ -97,5 +99,35 @@ describe('alphaFuturesItem / mergeFuturesItems', () => {
     expect(merged).toHaveLength(2);
     expect(merged.find(i => i.futures_symbol === 'BERAUSDT')!.source).toBe('alpha');
     expect(merged.find(i => i.futures_symbol === 'BERAUSDT')!.fdv).toBe(400);
+  });
+});
+
+describe('供应量与市值', () => {
+  it('同代码多个资产时按价格挑选，都对不上则不用', () => {
+    const monero = { circulating: 18e6, total: 18e6, max: null, price: 350 };
+    const moneroAi = { circulating: 1, total: 18e6, max: 18e6, price: 0.0002 };
+    expect(pickSupply([moneroAi, monero], 340)).toBe(monero);
+    expect(pickSupply([moneroAi, monero], 1)).toBeNull();
+    expect(pickSupply(undefined, 1)).toBeNull();
+  });
+
+  it('FDV 优先用最大供应量，没有则用总量，且不小于流通市值', () => {
+    expect(supplyMarketValues({ circulating: 10, total: 50, max: 100, price: 2 }, 2)).toEqual({ market_cap: 20, fdv: 200 });
+    expect(supplyMarketValues({ circulating: 10, total: 50, max: null, price: 2 }, 2)).toEqual({ market_cap: 20, fdv: 100 });
+    expect(supplyMarketValues({ circulating: 10, total: 5, max: null, price: 2 }, 2)).toEqual({ market_cap: 20, fdv: 20 });
+    expect(supplyMarketValues(null, 2)).toEqual({ market_cap: null, fdv: null });
+  });
+
+  it('未经 Alpha 的合约按当前价格计算流通市值和 FDV（带前缀合约按去前缀代码查）', () => {
+    const supplies = new Map([
+      ['PEPE', [{ circulating: 4e14, total: 4e14, max: null, price: 0.000011 }]],
+      ['BERA', [{ circulating: 100, total: 500, max: null, price: 1.9 }]],
+    ]);
+    const pepe = cexFuturesItem('1000PEPEUSDT', snapshot(), new Map(), new Map(), supplies)!;
+    expect(pepe.market_cap).toBeCloseTo(4e9);
+    expect(pepe.fdv).toBeCloseTo(4e9);
+    const bera = cexFuturesItem('BERAUSDT', snapshot(), new Map(), new Map(), supplies)!;
+    expect(bera.market_cap).toBeCloseTo(200);
+    expect(bera.fdv).toBeCloseTo(1000);
   });
 });
