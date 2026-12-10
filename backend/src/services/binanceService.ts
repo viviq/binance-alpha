@@ -230,6 +230,39 @@ export class BinanceService {
     return result;
   }
 
+  // 现货交易对首次上线时间：取第一根日 K 线的开盘时间；请求失败或没有数据时返回 null
+  async getSpotFirstOpenTime(pair: string): Promise<string | null> {
+    try {
+      const response = await this.spotApi.get('/klines', {
+        params: { symbol: pair, interval: '1d', startTime: 0, limit: 1 },
+      });
+      const openTime = Number(response.data?.[0]?.[0]);
+      return Number.isFinite(openTime) && openTime > 0 ? new Date(openTime).toISOString() : null;
+    } catch (error: any) {
+      if (process.env.NODE_ENV !== 'production') {
+        logger.error(`获取${pair}现货上线时间失败:`, error.message);
+      }
+      return null;
+    }
+  }
+
+  // 批量获取现货首次上线时间，以固定并发数请求
+  async getSpotFirstOpenTimes(pairs: string[], concurrency: number = 5): Promise<Map<string, string>> {
+    const result = new Map<string, string>();
+    let cursor = 0;
+
+    const worker = async () => {
+      while (cursor < pairs.length) {
+        const pair = pairs[cursor++];
+        const openTime = await this.getSpotFirstOpenTime(pair);
+        if (openTime) result.set(pair, openTime);
+      }
+    };
+
+    await Promise.all(Array.from({ length: Math.min(concurrency, pairs.length) }, worker));
+    return result;
+  }
+
   // 基于行情快照构造合约数据；合约数据不可用时返回 null（调用方不应覆盖数据库中的已有状态）
   buildFuturesData(symbol: string, snapshot: MarketSnapshot, openInterests: Map<string, number>): FuturesData | null {
     if (!snapshot.futuresOk) return null;

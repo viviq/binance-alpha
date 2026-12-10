@@ -1,7 +1,8 @@
 import { Router, Request, Response } from 'express';
 import { logger } from '../utils/logger';
 import { dbService } from '../database/dbService';
-import { messageQueue } from '../services/messageQueue';
+import { messageQueue, CACHE_KEYS } from '../services/messageQueue';
+import { FuturesListItem, alphaFuturesItem } from '../services/futuresList';
 import { announcementService } from '../services/announcementService';
 import { getCoinsCached } from '../services/coinCache';
 import { requireAdmin } from '../middleware/adminAuth';
@@ -414,6 +415,72 @@ router.post('/cleanup/logs', requireAdmin, async (req: Request, res: Response) =
       error: error.message || '清理失败',
       timestamp: new Date().toISOString()
     });
+  }
+});
+
+// ========== 合约页 ==========
+
+// 合约页列表：由采集器每轮生成；尚未生成时（如刚部署）退回只含 Alpha 合约的数据
+async function getFuturesList(): Promise<FuturesListItem[]> {
+  const cached = await messageQueue.getCache<FuturesListItem[]>(CACHE_KEYS.FUTURES_LIST);
+  if (cached) return cached;
+  const coins = await getCoinsCached();
+  return coins
+    .filter(c => c.alpha_id || c.alpha_listing_time)
+    .map(c => alphaFuturesItem(c, `${c.symbol}USDT`, null, new Map()))
+    .filter((item): item is FuturesListItem => item !== null);
+}
+
+const FUTURES_SYMBOL_PATTERN = /^[A-Z0-9]{2,40}$/;
+
+// 公开列表：不含隐藏名单中的合约
+router.get('/futures/coins', async (req: Request, res: Response) => {
+  try {
+    const [items, hidden] = await Promise.all([getFuturesList(), dbService.getHiddenFuturesSymbols()]);
+    res.json({
+      success: true,
+      data: items.filter(item => !hidden.has(item.futures_symbol)),
+      timestamp: new Date().toISOString()
+    });
+  } catch (error) {
+    logger.error('获取合约页列表失败:', error);
+    res.status(500).json({ success: false, error: '获取合约列表失败', timestamp: new Date().toISOString() });
+  }
+});
+
+// 管理列表：包含隐藏的合约，并标记 hidden
+router.get('/futures/coins/all', requireAdmin, async (req: Request, res: Response) => {
+  try {
+    const [items, hidden] = await Promise.all([getFuturesList(), dbService.getHiddenFuturesSymbols()]);
+    res.json({
+      success: true,
+      data: items.map(item => ({ ...item, hidden: hidden.has(item.futures_symbol) })),
+      timestamp: new Date().toISOString()
+    });
+  } catch (error) {
+    logger.error('获取合约页管理列表失败:', error);
+    res.status(500).json({ success: false, error: '获取合约列表失败', timestamp: new Date().toISOString() });
+  }
+});
+
+// 批量隐藏 / 取消隐藏合约（按合约交易对，如 BTCUSDT）
+// 请求体：{ symbols: string[], hidden: boolean }
+router.post('/futures/hidden', requireAdmin, async (req: Request, res: Response) => {
+  const { symbols, hidden } = req.body || {};
+  const list = Array.isArray(symbols)
+    ? Array.from(new Set(symbols.map((s: unknown) => String(s).toUpperCase())))
+    : [];
+  if (typeof hidden !== 'boolean' || list.length === 0 || list.length > 1000 ||
+      !list.every(s => FUTURES_SYMBOL_PATTERN.test(s))) {
+    res.status(400).json({ success: false, error: '参数无效', timestamp: new Date().toISOString() });
+    return;
+  }
+  try {
+    await dbService.setFuturesHidden(list, hidden);
+    res.json({ success: true, data: { count: list.length, hidden }, timestamp: new Date().toISOString() });
+  } catch (error) {
+    logger.error('更新合约隐藏状态失败:', error);
+    res.status(500).json({ success: false, error: '更新失败', timestamp: new Date().toISOString() });
   }
 });
 

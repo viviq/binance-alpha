@@ -4,7 +4,22 @@ import { messageQueue } from './messageQueue';
 import { logger } from '../utils/logger';
 import { announcementService } from './announcementService';
 import { CoinData } from '../types';
-import { buildCoinData, binancePairSymbol, isSameAsset, selectMatchingMarketData, toFiniteNumber } from './coinBuilder';
+import { buildCoinData, binancePairSymbol, selectMatchingMarketData } from './coinBuilder';
+import { FuturesListItem, alphaFuturesItem, cexFuturesItem, mergeFuturesItems, resolveSpotPair } from './futuresList';
+import { CACHE_KEYS } from './messageQueue';
+
+// 一轮采集中单个 Alpha 币种的处理结果
+interface ProcessedCoin {
+  coin: CoinData;
+  futuresSymbol: string;
+  // 现货数据与该 Alpha 代币匹配时的现货交易对
+  spotSymbol: string | null;
+}
+
+// 合约页列表缓存时长：每 5 分钟采集一次会覆盖，过期只发生在采集长时间失败时
+const FUTURES_LIST_TTL_SECONDS = 3600;
+// 每轮最多补查的现货上线时间数量（每个交易对只查一次，之后存库），避免首次运行时请求过于集中
+const SPOT_LISTING_LOOKUPS_PER_RUN = 150;
 
 export class DataCollector {
   private binanceService: BinanceService;
@@ -78,7 +93,8 @@ export class DataCollector {
   private readonly CONCURRENT_LIMIT = 10;
 
   // 收集所有数据
-  // 每轮请求：Alpha 列表 1 次 + 行情快照 3 次 + 已上线合约的未平仓量各 1 次（限并发）
+  // 每轮请求：Alpha 列表 1 次 + 行情快照 3 次 + 每个永续合约的未平仓量各 1 次（限并发）
+  //          + 尚未记录的现货上线时间（每个交易对只查一次）
   private async collectAllData(): Promise<void> {
     logger.info('开始收集币种数据...');
 
@@ -101,24 +117,68 @@ export class DataCollector {
       return;
     }
 
-    // 只为已上线合约的 Alpha 币种请求未平仓量
-    const listedFuturesSymbols = alphaCoins
-      .filter(c => {
-        const pair = binancePairSymbol(c);
-        if (!snapshot.futuresSymbols.has(pair)) return false;
-        // 价格对不上的同名合约不请求未平仓量
-        return isSameAsset(toFiniteNumber(snapshot.futuresTickers.get(pair)?.lastPrice), c);
-      })
-      .map(c => binancePairSymbol(c));
-    const openInterests = await this.binanceService.getOpenInterests(listedFuturesSymbols, this.CONCURRENT_LIMIT);
+    // 合约页展示全部加密货币永续合约（包括未经 Alpha 的），所以为每个合约请求未平仓量
+    const openInterests = await this.binanceService.getOpenInterests(
+      Array.from(snapshot.futuresSymbols.keys()),
+      this.CONCURRENT_LIMIT
+    );
 
-    const coinDataList: CoinData[] = [];
+    const processed: ProcessedCoin[] = [];
     for (const alphaCoin of alphaCoins) {
-      const coin = this.processCoinData(alphaCoin, snapshot, openInterests);
-      if (coin) coinDataList.push(coin);
+      const result = this.processCoinData(alphaCoin, snapshot, openInterests);
+      if (result) processed.push(result);
     }
 
-    await this.saveData(coinDataList);
+    await this.saveData(processed.map(p => p.coin));
+
+    // 合约页列表失败不影响主数据
+    try {
+      await this.updateFuturesList(processed, snapshot, openInterests);
+    } catch (error) {
+      logger.error('更新合约页列表失败:', error);
+    }
+  }
+
+  // 生成合约页列表（Alpha 上线的合约 + 未经 Alpha 直接上线的合约）并写入缓存
+  private async updateFuturesList(
+    processed: ProcessedCoin[],
+    snapshot: MarketSnapshot,
+    openInterests: Map<string, number>
+  ): Promise<void> {
+    // 本轮拿不到合约数据时保留上一轮的列表
+    if (!snapshot.futuresOk) return;
+
+    const alphaListed = processed.filter(p => p.coin.futures_data?.is_listed);
+    const alphaPairs = new Set(alphaListed.map(p => p.futuresSymbol));
+    const cexPairs = Array.from(snapshot.futuresSymbols.keys()).filter(pair => !alphaPairs.has(pair));
+
+    // 补查尚未记录的现货上线时间
+    const spotListedAt = await dbService.getSpotListingDates();
+    const spotPairs = new Set<string>();
+    for (const p of alphaListed) if (p.spotSymbol) spotPairs.add(p.spotSymbol);
+    for (const pair of cexPairs) {
+      const base = snapshot.futuresSymbols.get(pair)?.baseAsset || pair.replace(/USDT$/, '');
+      const spot = resolveSpotPair(base, snapshot);
+      if (spot) spotPairs.add(spot.pair);
+    }
+    const missing = Array.from(spotPairs).filter(pair => !spotListedAt.has(pair)).slice(0, SPOT_LISTING_LOOKUPS_PER_RUN);
+    if (missing.length > 0) {
+      const fetched = await this.binanceService.getSpotFirstOpenTimes(missing);
+      await dbService.saveSpotListingDates(fetched);
+      fetched.forEach((time, pair) => spotListedAt.set(pair, time));
+      logger.info(`补充现货上线时间 ${fetched.size}/${missing.length} 个`);
+    }
+
+    const alphaItems = alphaListed
+      .map(p => alphaFuturesItem(p.coin, p.futuresSymbol, p.spotSymbol, spotListedAt))
+      .filter((item): item is FuturesListItem => item !== null);
+    const cexItems = cexPairs
+      .map(pair => cexFuturesItem(pair, snapshot, openInterests, spotListedAt))
+      .filter((item): item is FuturesListItem => item !== null);
+
+    const items = mergeFuturesItems(alphaItems, cexItems);
+    await messageQueue.setCache(CACHE_KEYS.FUTURES_LIST, items, FUTURES_LIST_TTL_SECONDS);
+    logger.info(`合约页列表已更新：Alpha ${alphaItems.length} 个，非 Alpha ${cexItems.length} 个`);
   }
 
   // 处理单个币种数据（纯计算，不发网络请求）
@@ -126,7 +186,7 @@ export class DataCollector {
     alphaCoin: Partial<CoinData>,
     snapshot: MarketSnapshot,
     openInterests: Map<string, number>
-  ): CoinData | null {
+  ): ProcessedCoin | null {
     try {
       const pairSymbol = binancePairSymbol(alphaCoin);
       const rawFutures = this.binanceService.buildFuturesData(pairSymbol, snapshot, openInterests);
@@ -134,7 +194,11 @@ export class DataCollector {
 
       // 同代码不一定是同一资产：价格对不上时丢弃对应的现货/合约数据
       const { tickerData, futuresData } = selectMatchingMarketData(alphaCoin, rawTicker, rawFutures);
-      return buildCoinData(alphaCoin, tickerData, futuresData);
+      return {
+        coin: buildCoinData(alphaCoin, tickerData, futuresData),
+        futuresSymbol: pairSymbol,
+        spotSymbol: tickerData ? pairSymbol : null,
+      };
     } catch (error) {
       logger.error(`处理币种 ${alphaCoin.symbol} 失败:`, error);
       return null;

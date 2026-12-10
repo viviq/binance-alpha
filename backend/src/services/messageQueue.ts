@@ -14,6 +14,7 @@ export const CHANNELS = {
 export const CACHE_KEYS = {
   COINS_LIST: 'cache:coins:list',
   STATS: 'cache:stats',
+  FUTURES_LIST: 'cache:futures:list',
 };
 
 export class MessageQueueService {

@@ -207,6 +207,40 @@ export class DatabaseService {
     return result.rows.length > 0 ? result.rows[0].id : null;
   }
 
+  // ========== 合约页 ==========
+
+  async getSpotListingDates(): Promise<Map<string, string>> {
+    const result = await pool.query('SELECT pair, first_open_time FROM spot_listing_dates');
+    return new Map(result.rows.map(r => [r.pair, new Date(r.first_open_time).toISOString()]));
+  }
+
+  async saveSpotListingDates(dates: Map<string, string>): Promise<void> {
+    if (dates.size === 0) return;
+    await pool.query(
+      `INSERT INTO spot_listing_dates (pair, first_open_time)
+       SELECT * FROM unnest($1::text[], $2::timestamptz[])
+       ON CONFLICT (pair) DO UPDATE SET first_open_time = EXCLUDED.first_open_time`,
+      [Array.from(dates.keys()), Array.from(dates.values())]
+    );
+  }
+
+  async getHiddenFuturesSymbols(): Promise<Set<string>> {
+    const result = await pool.query('SELECT futures_symbol FROM futures_hidden');
+    return new Set(result.rows.map(r => r.futures_symbol));
+  }
+
+  async setFuturesHidden(futuresSymbols: string[], hidden: boolean): Promise<void> {
+    if (futuresSymbols.length === 0) return;
+    if (hidden) {
+      await pool.query(
+        'INSERT INTO futures_hidden (futures_symbol) SELECT unnest($1::text[]) ON CONFLICT DO NOTHING',
+        [futuresSymbols]
+      );
+    } else {
+      await pool.query('DELETE FROM futures_hidden WHERE futures_symbol = ANY($1::text[])', [futuresSymbols]);
+    }
+  }
+
   // 获取所有币对（从视图获取最新数据）
   async getAllCoins(): Promise<CoinData[]> {
     const query = `

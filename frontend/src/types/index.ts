@@ -19,6 +19,31 @@ export interface CoinData {
   contract_address?: string;
 }
 
+// 合约页的一行数据（后端 /api/futures/coins）
+export interface FuturesListItem {
+  symbol: string;
+  name: string;
+  // alpha：上过币安 Alpha；cex：未经 Alpha 直接在币安上线
+  source: 'alpha' | 'cex';
+  futures_symbol: string;
+  spot_symbol: string | null;
+  current_price: number | null;
+  price_change: number | null;
+  volume_24h: number | null;
+  market_cap: number | null;
+  fdv: number | null;
+  futures_data: {
+    is_listed: boolean;
+    listing_time?: string;
+    futures_price?: number | null;
+    open_interest?: number | null;
+    futures_volume_24h?: number | null;
+  };
+  spot_listed_at: string | null;
+  first_listed_at: string | null;
+  hidden?: boolean;
+}
+
 // 合约数据接口
 export interface FuturesData {
   is_listed: boolean;

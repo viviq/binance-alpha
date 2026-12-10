@@ -1,5 +1,5 @@
 import axios, { AxiosResponse } from 'axios';
-import { CoinData, ApiResponse, PaginatedResponse, FilterOptions, StatsData } from '../types';
+import { CoinData, ApiResponse, PaginatedResponse, FilterOptions, StatsData, FuturesListItem } from '../types';
 
 // 缓存管理
 class CacheManager {
@@ -224,6 +224,40 @@ export class ApiService {
     } catch (error) {
       console.error('刷新即将上线合约失败:', error);
       throw error;
+    }
+  }
+
+  // 合约页列表（不含隐藏的合约）
+  static async getFuturesCoins(): Promise<FuturesListItem[]> {
+    const response = await api.get<ApiResponse<FuturesListItem[]>>('/futures/coins');
+    if (!response.data.success) {
+      throw new Error(response.data.error || '获取合约列表失败');
+    }
+    return response.data.data || [];
+  }
+
+  // 管理：合约页全部合约（含隐藏，带 hidden 标记），需要后端的 ADMIN_TOKEN
+  static async getAllFuturesCoins(adminToken: string): Promise<FuturesListItem[]> {
+    try {
+      const response = await api.get<ApiResponse<FuturesListItem[]>>('/futures/coins/all', {
+        headers: { 'X-Admin-Token': adminToken },
+      });
+      return response.data.data || [];
+    } catch (error: any) {
+      throw new Error(error.response?.data?.error || error.message || '获取失败');
+    }
+  }
+
+  // 管理：批量隐藏 / 取消隐藏合约
+  static async setFuturesHidden(futuresSymbols: string[], hidden: boolean, adminToken: string): Promise<void> {
+    try {
+      await api.post(
+        '/futures/hidden',
+        { symbols: futuresSymbols, hidden },
+        { headers: { 'X-Admin-Token': adminToken } }
+      );
+    } catch (error: any) {
+      throw new Error(error.response?.data?.error || error.message || '更新失败');
     }
   }
 

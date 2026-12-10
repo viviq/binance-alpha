@@ -172,6 +172,24 @@ const migrations: Migration[] = [
         ON price_history (symbol, timestamp);
       DROP INDEX IF EXISTS idx_price_history_symbol;
     `
+  },
+  {
+    id: '005',
+    name: 'futures_page_tables',
+    sql: `
+      -- 币安现货交易对首次上线时间（只需获取一次）
+      CREATE TABLE IF NOT EXISTS spot_listing_dates (
+          pair VARCHAR(40) PRIMARY KEY,
+          first_open_time TIMESTAMPTZ NOT NULL,
+          created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+      );
+
+      -- 合约页隐藏名单（按合约交易对，如 BTCUSDT）
+      CREATE TABLE IF NOT EXISTS futures_hidden (
+          futures_symbol VARCHAR(40) PRIMARY KEY,
+          created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+      );
+    `
   }
   // 未来的迁移可以在这里添加
   // {
